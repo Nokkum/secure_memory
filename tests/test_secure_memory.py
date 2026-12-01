@@ -62,6 +62,17 @@ def test_out_of_bounds_raises_value_error_and_leaves_buffer_alone():
     assert sm.read(0, 4) == b"\x00" * 4
 
 
+def test_empty_write_is_bounds_checked_and_changes_nothing():
+    sm = SecureMemory(4)
+    sm.write(0, b"abcd")
+    sm.write(4, b"")
+    with pytest.raises(ValueError):
+        sm.write(5, b"")
+    assert sm.read(0, 4) == b"abcd"
+    sm.clear()
+    assert sm.read(0, 4) == b"\x00" * 4
+
+
 def test_write_refused_while_view_alive():
     sm = SecureMemory(4)
     sm.write(0, b"abcd")

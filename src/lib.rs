@@ -14,7 +14,7 @@ use pyo3::types::PyBytes;
 use zeroize::Zeroize;
 
 #[cfg(unix)]
-use libc::{mlock, munlock};
+use libc::mlock;
 
 #[cfg(windows)]
 use windows_sys::Win32::System::Memory::{VirtualLock, VirtualUnlock};
@@ -246,10 +246,8 @@ impl SecureView {
 
 impl SecureMemory {
     fn memoryview<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-        slf.py()
-            .import("builtins")?
-            .getattr("memoryview")?
-            .call1((slf,))
+        let ptr = unsafe { ffi::PyMemoryView_FromObject(slf.as_ptr()) };
+        unsafe { Bound::from_owned_ptr_or_err(slf.py(), ptr) }
     }
 
     fn exports(&self) -> usize {
@@ -266,7 +264,9 @@ impl SecureMemory {
         if end > self.data.len() {
             return Err(PyValueError::new_err("Write would exceed buffer size"));
         }
-        self.dirty = self.dirty.max(end);
+        if len != 0 {
+            self.dirty = self.dirty.max(end);
+        }
         Ok(&mut self.data.as_mut_slice()[offset..end])
     }
 
@@ -470,13 +470,6 @@ impl SecureMemory {
         }
     }
 
-    #[cfg(unix)]
-    fn unlock_memory(ptr: *mut u8, len: usize) {
-        unsafe {
-            munlock(ptr as *const libc::c_void, len);
-        }
-    }
-
     #[cfg(windows)]
     fn lock_memory(ptr: *mut u8, len: usize) -> std::io::Result<()> {
         if unsafe { VirtualLock(ptr as *mut _, len) } != 0 {
@@ -501,9 +494,6 @@ impl SecureMemory {
         ))
     }
 
-    #[cfg(not(any(unix, windows)))]
-    fn unlock_memory(_ptr: *mut u8, _len: usize) {}
-
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn exclude_from_core_dumps(ptr: *mut u8, len: usize) {
         unsafe {
@@ -511,29 +501,19 @@ impl SecureMemory {
         }
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn include_in_core_dumps(ptr: *mut u8, len: usize) {
-        unsafe {
-            libc::madvise(ptr as *mut libc::c_void, len, libc::MADV_DODUMP);
-        }
-    }
-
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     fn exclude_from_core_dumps(_ptr: *mut u8, _len: usize) {}
-
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    fn include_in_core_dumps(_ptr: *mut u8, _len: usize) {}
 }
 
 impl Drop for SecureMemory {
     fn drop(&mut self) {
         self.wipe();
-        let (ptr, len) = self.data.region();
-        if len != 0 {
+        #[cfg(windows)]
+        {
             if self.locked {
+                let (ptr, len) = self.data.region();
                 Self::unlock_memory(ptr, len);
             }
-            Self::include_in_core_dumps(ptr, len);
         }
     }
 }
@@ -690,6 +670,18 @@ mod tests {
         assert_eq!(mem.dirty, 64);
         mem.clear();
         assert_eq!(mem.dirty, 0);
+    }
+
+    #[test]
+    fn test_empty_write_leaves_dirty_untouched() {
+        let mut mem = SecureMemory::new(64, false).unwrap();
+        mem.write_slice(64, b"").unwrap();
+        assert_eq!(mem.dirty, 0);
+        mem.write_slice(0, b"ab").unwrap();
+        mem.write_slice(40, b"").unwrap();
+        assert_eq!(mem.dirty, 2);
+        assert!(mem.write_slice(65, b"").is_err());
+        assert_eq!(mem.dirty, 2);
     }
 
     #[test]

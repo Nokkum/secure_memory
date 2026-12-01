@@ -1,5 +1,11 @@
 <h1 align="center"> Changelog </h1>
 
+# Unreleased
+- **Release**: on Unix, dropping a buffer no longer calls `munlock` and `madvise(MADV_DODUMP)` before `munmap`. Unmapping already removes the lock and the dump exclusion, so this saves two system calls per buffer. Windows still unlocks before `VirtualFree`. See [Design Decisions](docs/design-decisions.md), decision 18.
+- **Views**: `with_buffer()` and `view()` create the memoryview with `PyMemoryView_FromObject` directly instead of importing `builtins` and calling `memoryview` on every use. Behaviour is unchanged.
+- **Zeroization**: a zero-length `write()` no longer moves the high-water mark, so `write(n, b"")` cannot make a later `clear()` or drop touch `n` bytes that were never written.
+- **Tests**: added `test_empty_write_leaves_dirty_untouched` and `test_empty_write_is_bounds_checked_and_changes_nothing`.
+
 # v0.3.2
 - **Zeroization**: `clear()` and drop wipe only the bytes that were written, tracked by a high-water mark, instead of every byte. A large buffer that was never filled is no longer committed to memory just to be wiped. See [Memory Protection](docs/memory-protection.md).
 - **Buffer protocol**: the exported pointer is the allocation's own pointer rather than one derived from a shared slice, and a failed `__getbuffer__` leaves `view->obj` NULL as CPython expects.

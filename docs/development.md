@@ -12,7 +12,7 @@
 |---|---|---|
 | `pyo3` | 0.29 | Python bindings, buffer protocol, `PyBuffer` |
 | `zeroize` | 1.7 | Volatile wiping of the buffer |
-| `libc` (Unix only) | 0.2 | `mmap`, `munmap`, `mlock`, `munlock`, `madvise`, `sysconf` |
+| `libc` (Unix only) | 0.2 | `mmap`, `munmap`, `mlock`, `madvise`, `sysconf` |
 | `windows-sys` (Windows only) | 0.61 | `VirtualAlloc`, `VirtualFree`, `VirtualLock`, `VirtualUnlock`, `GetSystemInfo` (features `Win32_System_Memory`, `Win32_System_SystemInformation`) |
 | `pyo3` with `auto-initialize` (dev) | 0.29 | Embedding an interpreter for the Rust unit tests |
 

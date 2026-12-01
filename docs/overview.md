@@ -9,7 +9,7 @@ Python has no built-in way to hold a secret (a key, a token, a password) in memo
 1. **Allocates on dedicated pages.** Each buffer is placed on whole memory pages that belong to it alone, obtained directly from the OS and zero-filled.
 2. **Locks the pages into RAM** (`mlock` on Unix, `VirtualLock` on Windows) so they are not written to swap. Locking is best-effort by default and can be made mandatory with `require_lock=True`.
 3. **Keeps the pages out of core dumps** on Linux and Android (`MADV_DONTDUMP`), best-effort.
-4. **Zeroizes before release.** The contents are overwritten with zeros on `clear()` and again, unconditionally, when the object is dropped, before the pages are unlocked and returned to the OS.
+4. **Zeroizes before release.** The contents are overwritten with zeros on `clear()` and again, unconditionally, when the object is dropped, before the pages are returned to the OS.
 5. **Gives zero-copy, read-only access** through the Python buffer protocol (`memoryview(sm)`), `with_buffer()` and `view()`, so consumers such as `hashlib` can read the secret without it being copied into a Python object.
 6. **Keeps views consistent.** `write()` is refused while any view exists, so a reader never observes a half-written secret, and `with_buffer()`/`view()` detect views that were kept alive past their scope.
 

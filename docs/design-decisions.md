@@ -82,8 +82,8 @@ Each entry records what was decided, why, and what it costs.
 
 ## 14. Core-dump exclusion on Linux and Android only, best-effort
 
-**Decision.** `MADV_DONTDUMP` on the region, undone on drop; nothing on other platforms.
-**Why.** It is available, cheap and undoable on Linux and Android; the other platforms have no equivalent applied here. Undoing it prevents unrelated memory reusing the pages from being left out of dumps.
+**Decision.** `MADV_DONTDUMP` on the region; nothing on other platforms, and nothing to undo on drop.
+**Why.** It is available and cheap on Linux and Android; the other platforms have no equivalent applied here. The mark is a property of the mapping, and the mapping is unmapped on drop (decision 18), so unrelated memory can never inherit it.
 **Cost.** Failure is silent, and macOS and Windows dumps can contain the secret.
 
 ## 15. Error vocabulary
@@ -93,8 +93,8 @@ Each entry records what was decided, why, and what it costs.
 
 ## 16. Wipe only the bytes that were written
 
-**Decision.** `SecureMemory` records the end of the furthest range `write()` has handed out (`dirty`). `clear()` and `Drop` zeroize `[0, dirty)`, and `clear()` resets `dirty` to 0. `PageBuf` implements no `DerefMut`, so `write()` is the only way bytes can become non-zero.
-**Why.** Pages come from the OS zero-filled and committed lazily (decision 4). Wiping all `len` bytes touched every page, so clearing or dropping a large, never-filled buffer whose lock had failed committed all of it, which could exhaust memory. Bytes above the mark are known to be zero, so skipping them changes nothing observable. `dirty` is raised before the copy, so a write that fails part-way is still wiped.
+**Decision.** `SecureMemory` records the end of the furthest non-empty range `write()` has handed out (`dirty`). `clear()` and `Drop` zeroize `[0, dirty)`, and `clear()` resets `dirty` to 0. `PageBuf` implements no `DerefMut`, so `write()` is the only way bytes can become non-zero.
+**Why.** Pages come from the OS zero-filled and committed lazily (decision 4). Wiping all `len` bytes touched every page, so clearing or dropping a large, never-filled buffer whose lock had failed committed all of it, which could exhaust memory. Bytes above the mark are known to be zero, so skipping them changes nothing observable. `dirty` is raised before the copy, so a write that fails part-way is still wiped. An empty write cannot make a byte non-zero, so it leaves `dirty` alone; otherwise `write(n, b"")` with a large `n` would make the next wipe touch `n` bytes that were never written.
 **Cost.** One more field, and an invariant (architecture, invariant 7) that every future write path must preserve.
 
 ## 17. No comments in `src/lib.rs`
@@ -102,3 +102,15 @@ Each entry records what was decided, why, and what it costs.
 **Decision.** `src/lib.rs` carries no comments except its header line, and no doc comments.
 **Why.** Doc comments on `#[pyclass]` and `#[pymethods]` items become runtime docstrings, which would then have to stay in sync with the stub and these documents. Explanations live in `docs/`, and each `unsafe` block's invariant is listed in [Architecture](architecture.md#where-unsafe-is-used).
 **Cost.** A reader of the source has to open the documents to learn why something is the way it is.
+
+## 18. Let `munmap` release the lock and the dump exclusion
+
+**Decision.** On Unix, `Drop` zeroizes and unmaps. It does not call `munlock` or `madvise(MADV_DODUMP)` first. On Windows the explicit `VirtualUnlock` before `VirtualFree` stays.
+**Why.** Each buffer owns its mapping (decision 3), and unmapping a range removes memory locks held on it (POSIX). `MADV_DONTDUMP` lives in the mapping's flags and is discarded with it, so nothing else can inherit it. Both calls were therefore redundant, and each cost a system call per buffer.
+**Cost.** Correctness depends on the OS releasing locks on unmap, which POSIX specifies and Linux, macOS and the BSDs do. If `munmap` itself failed, which is not expected for a whole mapping, locked pages could stay locked; before, they would have been unlocked first. The Windows path is left as it was because it does not rely on `VirtualFree` semantics.
+
+## 19. Create views with `PyMemoryView_FromObject`
+
+**Decision.** `with_buffer()` and `view()` create their memoryview by calling `PyMemoryView_FromObject` directly.
+**Why.** `memoryview(obj)` is a thin wrapper around that function, so the result and the errors are the same. Going through Python meant importing `builtins`, looking up `memoryview` and dispatching a call on every scoped access.
+**Cost.** One more `unsafe` block, whose invariant is listed in [Architecture](architecture.md#where-unsafe-is-used).

@@ -17,7 +17,7 @@ Each successful export:
 1. increments the `exports` counter;
 2. stores a strong reference to the `SecureMemory` in the `Py_buffer`;
 
-and each release decrements the counter. Because of the strong reference the object, and therefore its `Drop` (the zeroize and unlock), cannot run while any view exists.
+and each release decrements the counter. Because of the strong reference the object, and therefore its `Drop` (the zeroize and release), cannot run while any view exists.
 
 ## Rules while views exist
 

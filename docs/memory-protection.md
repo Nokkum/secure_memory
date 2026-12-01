@@ -74,7 +74,7 @@ A locked page is not written to swap while the process runs. Locking does not pr
 
 ## Core dumps
 
-On Linux and Android, after locking, `madvise(region, MADV_DONTDUMP)` marks the pages so they are left out of core dumps. Before the memory is returned, `madvise(region, MADV_DODUMP)` undoes it, so the allocator or kernel does not inherit a stale exclusion.
+On Linux and Android, after locking, `madvise(region, MADV_DONTDUMP)` marks the pages so they are left out of core dumps. The mark belongs to the mapping and is discarded when the mapping is unmapped on drop, so nothing else inherits it and nothing has to be undone.
 
 - The result of `madvise` is ignored: if it fails, the pages simply stay dumpable.
 - macOS and Windows have no equivalent applied. A crash dump there can contain the secret.
@@ -85,9 +85,9 @@ On Linux and Android, after locking, `madvise(region, MADV_DONTDUMP)` marks the 
 The bytes of the buffer that were ever written are overwritten with zeros, using the `zeroize` crate (volatile writes that the optimiser may not remove), in two places:
 
 - `clear()`, on demand, in place; the length is unchanged;
-- `Drop`, always, before unlocking and unmapping.
+- `Drop`, always, before the pages are released.
 
-The buffer keeps a high-water mark: the end of the furthest range `write()` has handed out. `clear()` and `Drop` wipe from offset 0 up to that mark, and `clear()` then resets it. Everything above the mark has never been written, so it is still zero from the allocation and needs no wipe. This matters when locking failed (or was not required) and a very large buffer was never filled: its pages are committed lazily, and writing zeros over all of them in `clear()` or on drop would commit every page just to wipe nothing.
+The buffer keeps a high-water mark: the end of the furthest range `write()` has handed out. `clear()` and `Drop` wipe from offset 0 up to that mark, and `clear()` then resets it. A zero-length `write()` does not move the mark. Everything above the mark has never been written, so it is still zero from the allocation and needs no wipe. This matters when locking failed (or was not required) and a very large buffer was never filled: its pages are committed lazily, and writing zeros over all of them in `clear()` or on drop would commit every page just to wipe nothing.
 
 Page padding beyond `len` is never written either, for the same reason.
 
@@ -98,9 +98,10 @@ What is outside the zeroize boundary: any copy made from the buffer (`read()`, `
 `Drop for SecureMemory` runs, then the `PageBuf` field drops:
 
 1. zeroize;
-2. unlock (if locked);
-3. `MADV_DODUMP` (Linux/Android);
-4. `munmap` / `VirtualFree`.
+2. `VirtualUnlock` (Windows, if locked);
+3. `munmap` / `VirtualFree`.
+
+On Unix there is no separate unlock or `MADV_DODUMP` step. Unmapping a range removes the memory locks held on it, and the `MADV_DONTDUMP` mark is part of the mapping and is discarded with it, so skipping both saves two system calls per buffer.
 
 ## Platform matrix
 
@@ -123,4 +124,4 @@ What is outside the zeroize boundary: any copy made from the buffer (`read()`, `
 | Platform cannot lock at all, default mode | Buffer works, `is_locked()` is `False` |
 | Platform cannot lock at all, `require_lock=True` | `OSError` |
 | `madvise(MADV_DONTDUMP)` fails | Ignored; pages stay dumpable |
-| `munlock`/`madvise(MADV_DODUMP)` fails on drop | Ignored; memory is unmapped regardless |
+| `VirtualUnlock` fails on drop (Windows) | Ignored; memory is released regardless |

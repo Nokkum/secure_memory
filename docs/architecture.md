@@ -20,11 +20,11 @@
  +---------------------- memory layer (plain Rust) --------------------+
  |  PageBuf: page-aligned, page-multiple, zero-filled region           |
  |  platform functions:                                                |
- |    page_size  os_alloc/os_free  lock_memory/unlock_memory           |
- |    exclude_from_core_dumps/include_in_core_dumps                    |
+ |    page_size  os_alloc/os_free  lock_memory                         |
+ |    exclude_from_core_dumps  (Windows only: unlock_memory)           |
  +----------------------------------+----------------------------------+
                                     |
-   OS:  mmap/munmap, mlock/munlock, madvise   (Unix)
+   OS:  mmap/munmap, mlock, madvise   (Unix)
         VirtualAlloc/VirtualFree, VirtualLock/VirtualUnlock (Windows)
 ```
 
@@ -39,12 +39,12 @@ Everything below is in `src/lib.rs`, in this order.
 | `SecureMemory` (`#[pyclass]`) | The buffer handle. Fields: `data: PageBuf`, `locked: bool`, `exports: AtomicUsize`, `dirty: usize`. |
 | `#[pymethods] impl SecureMemory` | The public API: `new`, `write`, `read`, `clear`, `is_locked`, `len`, `__len__`, `__bool__`, `as_bytes`, `with_buffer`, `view`, `__getbuffer__`, `__releasebuffer__`. |
 | `SecureView` (`#[pyclass]`) | Context manager returned by `view()`. Fields: `owner: Py<SecureMemory>`, `view: Option<Py<PyAny>>`. Methods: `__enter__`, `__exit__`. |
-| `impl SecureMemory` (private, first block) | Helpers: `memoryview`, `exports`, `exports_checked`, `write_range`, `wipe`, and `write_slice` (test builds only). |
+| `impl SecureMemory` (private, first block) | Helpers: `memoryview` (calls `PyMemoryView_FromObject` directly), `exports`, `exports_checked`, `write_range`, `wipe`, and `write_slice` (test builds only). |
 | `page_size`, `query_page_size` | Host page size, queried once and cached. |
 | `os_alloc`, `os_free` | Page allocation and release, one implementation per platform family. |
 | `PageBuf` | Owner of one page-aligned region. Implements `Deref` to `[u8]` (no `DerefMut`; see invariant 7), `Drop`, and `Send`/`Sync`. |
-| `impl SecureMemory` (private, platform block) | `lock_memory`, `lock_error`, `unlock_memory`, `exclude_from_core_dumps`, `include_in_core_dumps`. |
-| `Drop for SecureMemory` | Zeroize, unlock, restore dump eligibility. |
+| `impl SecureMemory` (private, platform block) | `lock_memory`, `lock_error`, `exclude_from_core_dumps`, and `unlock_memory` (Windows only). |
+| `Drop for SecureMemory` | Zeroize; on Windows also unlock. Unix needs nothing more (see invariant 5). |
 | `mod tests` | Rust unit tests (embedded Python via PyO3's `auto-initialize`). |
 
 ## Data model
@@ -68,7 +68,7 @@ SecureView
 `PageBuf` derefs to `[u8]` of length `len`. `region_len` is `len` rounded up to
 a whole number of pages, or `0` for an empty buffer (which allocates nothing).
 
-`dirty` is the length of the prefix of the buffer that has ever been written: the end of the furthest range `write_range` has handed out since the last wipe (see invariant 7).
+`dirty` is the length of the prefix of the buffer that has ever been written: the end of the furthest non-empty range `write_range` has handed out since the last wipe (see invariant 7).
 
 ### Invariants
 
@@ -76,9 +76,9 @@ a whole number of pages, or `0` for an empty buffer (which allocates nothing).
 2. Every successful `__getbuffer__` stores a strong reference to the `SecureMemory` in the `Py_buffer`, so the object, and therefore its `Drop`, outlives every view.
 3. `exports` equals the number of successful `__getbuffer__` calls minus the `__releasebuffer__` calls: the number of live exports.
 4. `write()` only proceeds while `exports == 0`.
-5. `locked` is `true` only if the whole region was locked successfully, and `Drop` unlocks the region if and only if `locked` is `true`.
+5. `locked` is `true` only if the whole region was locked successfully. The lock and the `MADV_DONTDUMP` mark belong to the mapping and end with it: `munmap` removes both on Unix, and on Windows `Drop` unlocks the region if and only if `locked` is `true`, before `VirtualFree`.
 6. Bytes in the region beyond `len` (page padding) are never written, so they stay zero from allocation.
-7. `dirty <= len`, and every byte at offset `dirty` or above is zero. `write_range` raises `dirty` to the end of each range it hands out, before that range is written; `wipe` zeroizes `[0, dirty)` and resets `dirty` to 0. Nothing else can write to the buffer: `PageBuf` has no `DerefMut`, `as_mut_slice` is private to the module, and the buffer protocol export is read-only.
+7. `dirty <= len`, and every byte at offset `dirty` or above is zero. `write_range` raises `dirty` to the end of each non-empty range it hands out, before that range is written (an empty range cannot make a byte non-zero, so it leaves `dirty` alone); `wipe` zeroizes `[0, dirty)` and resets `dirty` to 0. Nothing else can write to the buffer: `PageBuf` has no `DerefMut`, `as_mut_slice` is private to the module, and the buffer protocol export is read-only.
 8. The pointer stored in a `Py_buffer` is the region's own pointer (`PageBuf::region`), not one derived from a `&[u8]`. Taking `&mut self` for `write()` or `clear()` therefore does not invalidate the pointers that live views hold.
 
 ## Lifecycle
@@ -100,10 +100,10 @@ If step 3 raises, the `PageBuf` is dropped and unmapped; nothing was ever writte
 ### Destruction: `Drop for SecureMemory`, then `Drop for PageBuf`
 
 1. `wipe`: zeroize the first `dirty` bytes (volatile writes via the `zeroize` crate). The rest of the buffer was never written and is still zero from allocation.
-2. If the region is non-empty: `unlock_memory` if `locked`, then `include_in_core_dumps`, so the allocator does not inherit the exclusion.
+2. On Windows, if `locked`: `unlock_memory`. On Unix there is no separate step: unmapping removes the lock and the `MADV_DONTDUMP` mark with the mapping, and the next mapping at that address starts without either.
 3. The `data` field drops: `PageBuf::drop` calls `os_free` (`munmap` / `VirtualFree`).
 
-The order matters: the pages are wiped while still locked, and only then unlocked and returned.
+The order matters: the pages are wiped while still locked, and only then released.
 
 ## Operation flows
 
@@ -114,7 +114,7 @@ write(offset, data)
       exports != 0            -> BufferError (nothing written)
       offset + len overflows  -> ValueError
       offset + len > len      -> ValueError (nothing written)
-      otherwise               -> dirty = max(dirty, offset + len)
+      otherwise               -> dirty = max(dirty, offset + len), unless len == 0
   copy_to_slice(dest)         one copy: source buffer -> secure pages
 
 with_buffer(callback)
@@ -151,7 +151,8 @@ with_buffer(callback)
 | `PageBuf` slices (`from_raw_parts`, `from_raw_parts_mut`) | Build `&[u8]` / `&mut [u8]` over the region. | `ptr` is valid for `len` bytes, or `len == 0` and `ptr` is a non-null dangling pointer. `&mut self` is exclusive. |
 | `unsafe impl Send/Sync for PageBuf` | Raw pointer field blocks the auto-impls. | The allocation is uniquely owned. |
 | `os_alloc` / `os_free` | `mmap`/`munmap`, `VirtualAlloc`/`VirtualFree`, `alloc_zeroed`/`dealloc`. | Sizes are page multiples; `os_free` receives exactly what `os_alloc` returned. |
-| `lock_memory`, `unlock_memory`, core-dump functions | `mlock`, `munlock`, `madvise`, `VirtualLock`, `VirtualUnlock`. | They act on a live region owned by the caller. |
+| `lock_memory`, Windows `unlock_memory`, `exclude_from_core_dumps` | `mlock`, `madvise`, `VirtualLock`, `VirtualUnlock`. | They act on a live region owned by the caller. |
+| `SecureMemory::memoryview` | `PyMemoryView_FromObject`, then `Bound::from_owned_ptr_or_err`. | The GIL is held (the `Python` token comes from `slf`), `slf.as_ptr()` is a valid object pointer for the call, and the result is either a new reference, which `from_owned_ptr_or_err` takes ownership of, or NULL with the exception set, which it turns into a `PyErr`. |
 | `query_page_size` | `sysconf`, `GetSystemInfo`. | No preconditions; `SYSTEM_INFO` is plain data. |
 | `__getbuffer__` / `__releasebuffer__` | Fill in a CPython `Py_buffer`. | `data` never moves; the view owns a strong reference to the object. |
 
@@ -160,7 +161,7 @@ with_buffer(callback)
 | `cfg` | Used for |
 |---|---|
 | `unix` | `libc` dependency; `mmap`, `mlock`, `sysconf` paths |
-| `windows` | `windows-sys` dependency; `VirtualAlloc`, `VirtualLock`, `GetSystemInfo` paths |
+| `windows` | `windows-sys` dependency; `VirtualAlloc`, `VirtualLock`, `GetSystemInfo` paths, and the unlock in `Drop` |
 | `not(any(unix, windows))` | Portable fallbacks: `std::alloc`, a 4096-byte page size, lock reports `Unsupported` |
-| `any(target_os = "linux", target_os = "android")` | `MADV_DONTDUMP` / `MADV_DODUMP`; no-op stubs elsewhere |
+| `any(target_os = "linux", target_os = "android")` | `MADV_DONTDUMP`; a no-op stub elsewhere |
 | `test` | `write_slice`, the `tests` module |
