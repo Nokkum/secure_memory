@@ -1,6 +1,6 @@
 <h1 align="center"> Changelog </h1>
 
-# Unreleased
+# v0.3.3
 - **Release**: on Unix, dropping a buffer no longer calls `munlock` and `madvise(MADV_DODUMP)` before `munmap`. Unmapping already removes the lock and the dump exclusion, so this saves two system calls per buffer. Windows still unlocks before `VirtualFree`. See [Design Decisions](docs/design-decisions.md), decision 18.
 - **Views**: `with_buffer()` and `view()` create the memoryview with `PyMemoryView_FromObject` directly instead of importing `builtins` and calling `memoryview` on every use. Behaviour is unchanged.
 - **Zeroization**: a zero-length `write()` no longer moves the high-water mark, so `write(n, b"")` cannot make a later `clear()` or drop touch `n` bytes that were never written.
